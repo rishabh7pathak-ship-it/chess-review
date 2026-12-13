@@ -16,6 +16,7 @@ button{background:var(--acc);color:var(--onacc);border:0;cursor:pointer}button:d
 .sq{position:relative;cursor:pointer}.sq.last{background-image:linear-gradient(#f2c40066,#f2c40066)}.sq.dot::after{content:"";position:absolute;inset:36%;border-radius:50%;background:#188a5099}.sq.dot:has(span)::after{inset:4%;background:none;border:3px solid #188a50}
 .bg{display:inline-block;min-width:22px;height:22px;padding:0 3px;border-radius:11px;color:#fff;font:700 12px/22px system-ui;text-align:center;text-shadow:none}.sq .bg{position:absolute;top:0;right:0;z-index:1;pointer-events:none}.sq.dot:has(.bg)::after{display:none}
 table{width:100%;text-align:center}td:nth-child(2){text-align:left}
+.sq.check{background-image:radial-gradient(circle,#e5393577 25%,#e5393533 55%,transparent 72%)}
 #eval{height:10px}#board{touch-action:none;user-select:none;display:grid;grid-template-columns:repeat(8,1fr);aspect-ratio:1;container-type:inline-size}
 .sq{border:0;margin:0;padding:0;border-radius:0;aspect-ratio:1;font-size:10cqw;line-height:1;background:#e6dcc6}
 .sq.d{background:#8296a8}.sq.sel{box-shadow:inset 0 0 0 4px #e0a100}.sq.best{box-shadow:inset 0 0 0 4px #188a50}
@@ -23,15 +24,17 @@ table{width:100%;text-align:center}td:nth-child(2){text-align:left}
 #moves{max-height:240px;overflow:auto}#moves button,#list button{background:none;color:var(--ink);text-align:left}
 #list button{display:block;width:100%}#moves .on{outline:2px solid var(--acc)}
 progress{width:100%}
+#mate{font-size:1.1rem;font-weight:800;text-align:center;background:#c92a2a;color:#fff;border-radius:8px;padding:8px}#mate:empty{display:none}
 </style>
 </head>
 <body>
 <main>
-<header><h1>Second Look <small>v3</small></h1><div id="auth"></div></header>
+<header><h1>Second Look <small>v9</small></h1><div id="auth"></div></header>
 <div>
   <section>
     <progress id="eval" max="100" value="50" aria-label="White advantage"></progress>
     <div id="board"></div>
+    <p id="mate" aria-live="assertive"></p>
     <p id="info" aria-live="polite">Play moves here, or load a game.</p>
     <button id="prev">Back</button> <button id="next">Forward</button>
     <button id="undo">Undo</button>
@@ -121,8 +124,36 @@ const sb = SUPABASE_URL ? supabase.createClient(SUPABASE_URL, SUPABASE_KEY) : nu
 
 let game = new Chess(), me = '', review = null, ply = 0, sel = null, flip = false, puzzle = null, queue = [], busy = false, user = null, engine;
 
+// Wooden "knock" made in the browser; a capture sounds heavier
+let audio, shown = '';
+const unlock = () => { audio ||= new (window.AudioContext || window.webkitAudioContext)(); audio.resume(); };
+document.addEventListener('pointerdown', unlock, true);
+document.addEventListener('keydown', unlock, true);
+// Real recordings: put move.mp3 and capture.mp3 next to index.html
+const clips = {move: new Audio('move.mp3'), capture: new Audio('capture.mp3')};
+function knock(heavy) {
+  const clip = heavy && !clips.capture.error ? clips.capture : clips.move;
+  if (!clip.error) { clip.currentTime = 0; clip.play().catch(() => tone(heavy)); }
+  else tone(heavy);
+}
+function tone(heavy) {
+  if (!audio) return;
+  // A soft, short wooden tap (no hiss)
+  const t = audio.currentTime, osc = audio.createOscillator(), vol = audio.createGain();
+  osc.type = 'triangle';
+  osc.frequency.setValueAtTime(heavy ? 260 : 380, t);
+  osc.frequency.exponentialRampToValueAtTime(heavy ? 90 : 140, t + 0.06);
+  vol.gain.setValueAtTime(heavy ? 0.7 : 0.5, t);
+  vol.gain.exponentialRampToValueAtTime(0.001, t + (heavy ? 0.11 : 0.07));
+  osc.connect(vol).connect(audio.destination);
+  osc.start(t); osc.stop(t + 0.12);
+}
 function draw(fen = game.fen(), best, last) {
   const c = new Chess(fen), files = 'abcdefgh';
+  const board = fen.split(' ')[0], men = t => t.replace(/[^a-z]/gi, '').length;
+  if (shown && board !== shown) knock(men(board) < men(shown));
+  shown = board;
+  $('mate').textContent = c.in_checkmate() ? `♚ Checkmate! ${c.turn() === 'w' ? 'Black' : 'White'} wins` : c.in_stalemate() ? 'Stalemate: draw' : c.in_check() ? `Check! ${c.turn() === 'w' ? 'White' : 'Black'} king is threatened` : '';
   const h = game.history({verbose: true}).at(-1);
   if (!last && !review && !puzzle && h) last = h.from + h.to;
   const dots = sel ? c.moves({square: sel, verbose: true}).map(m => m.to) : [];
@@ -132,6 +163,7 @@ function draw(fen = game.fen(), best, last) {
     const n = flip ? 63 - i : i, r = Math.floor(n / 8), f = n % 8, q = files[f] + (8 - r), p = c.get(q);
     const b = document.createElement('button');
     b.className = 'sq' + ((r + f) % 2 ? ' d' : '') + (sel === q ? ' sel' : '') + (has(best, q) ? ' best' : '') + (has(last, q) ? ' last' : '') + (dots.includes(q) ? ' dot' : '');
+    if (p && p.type === 'k' && p.color === c.turn() && c.in_check()) b.classList.add('check');
     b.dataset.s = q;
     b.setAttribute('aria-label', q + (p ? ` ${p.color}${p.type}` : ''));
     if (p) b.innerHTML = `<span class="${p.color}">${G[p.type]}\uFE0E</span>`;
@@ -175,9 +207,35 @@ function tap2(c, q) {
     if (!ok) return draw(puzzle.fen);
     puzzle = null; return draw(c.fen(), null, m.from + m.to);
   }
-  me = ''; draw();
+  me = ''; redo = []; draw();
   $('moves').textContent = game.history().join(' ');
   $('info').textContent = game.in_checkmate() ? 'Checkmate.' : game.game_over() ? 'Draw.' : `${game.turn() === 'w' ? 'White' : 'Black'} to move.`;
+}
+
+const NPM = 'https://cdn.jsdelivr.net/npm/stockfish@';
+const ENGINES = [
+  ['Stockfish 18', NPM + '18.0.0/bin/stockfish-18-lite-single'],
+  ['Stockfish 18', NPM + '18.0.0/src/stockfish-18-lite-single'],
+  ['Stockfish 17.1', NPM + '17.1.0/src/stockfish-17.1-lite-single-03e3232'],
+  ['Stockfish 10', null]
+];
+async function startEngine(id) {
+  for (const [name, base] of ENGINES) {
+    try {
+      if (base && !(await fetch(base + '.js', {method: 'HEAD'})).ok) continue;
+      if (id !== run) return null;
+      const boot = URL.createObjectURL(new Blob([`importScripts('${base ? base + '.js' : ENGINE}')`], {type: 'text/javascript'}));
+      engine = new Worker(base ? boot + '#' + encodeURIComponent(base + '.wasm') : boot);
+      await new Promise((res, rej) => {
+        const t = setTimeout(rej, 45000);
+        engine.onerror = () => { clearTimeout(t); rej(); };
+        engine.onmessage = e => { if (String(e.data).includes('readyok')) { clearTimeout(t); res(); } };
+        engine.postMessage('uci'); engine.postMessage('isready');
+      });
+      return name;
+    } catch { if (id !== run) return null; engine?.terminate(); engine = null; }
+  }
+  return null;
 }
 
 function ask(fen) {
@@ -219,10 +277,10 @@ async function analyse() {
   const r = review = {title: `${head.White || 'White'} vs ${head.Black || 'Black'}`, mine, moves, pos};
   ply = 0; show();
   try {
-    let lite = false;
-    try { engine = new Worker(URL.createObjectURL(new Blob([`importScripts('${ENGINE}')`], {type: 'text/javascript'}))); }
-    catch { lite = true; }
-    $('info').textContent = 'Starting the engine…';
+    $('info').textContent = 'Loading Stockfish (about 7 MB the first time)…';
+    const name = await startEngine(id);
+    if (id !== run) return;
+    let lite = !name; r.lite = lite; r.engine = name;
     for (let i = 0; i < pos.length; i++) {
       const p = new Chess(pos[i].fen);
       const x = p.in_checkmate() ? {cp: -10000} : (p.in_draw() || p.in_stalemate()) ? {cp: 0} : lite ? await liteAsk(pos[i].fen) : await ask(pos[i].fen).catch(() => {
@@ -251,7 +309,7 @@ function show() {
   const done = review.moves.filter(m => m.tag);
   const acc = col => { const a = done.filter(m => m.color === col); return a.length ? (a.reduce((t, m) => t + m.acc, 0) / a.length).toFixed(1) + '%' : 'n/a'; };
   const n = (t, col) => done.filter(m => m.tag === t && m.color === col).length;
-  $('summary').innerHTML = `<b>${esc(review.title)}</b>${review.lite ? '<br>Basic engine used (Stockfish did not load), so results are rough.' : ''}<table><tr><td></td><td></td><th>White</th><th>Black</th></tr><tr><td></td><td>Accuracy</td><td>${acc('w')}</td><td>${acc('b')}</td></tr>` +
+  $('summary').innerHTML = `<b>${esc(review.title)}</b>${review.engine ? '<br>Engine: ' + review.engine : ''}${review.lite ? '<br>Basic engine used (Stockfish did not load), so results are rough.' : ''}<table><tr><td></td><td></td><th>White</th><th>Black</th></tr><tr><td></td><td>Accuracy</td><td>${acc('w')}</td><td>${acc('b')}</td></tr>` +
     Object.keys(ICON).map(t => `<tr><td>${badge(t)}</td><td>${t}</td><td>${n(t,'w')}</td><td>${n(t,'b')}</td></tr>`).join('') + '</table>';
   $('moves').innerHTML = '';
   review.moves.forEach((m, i) => {
@@ -323,17 +381,28 @@ $('fetch').onclick = async () => {
         cancel();
         const g = new Chess();
         if (!g.load_pgn(pgn, {sloppy: true})) return $('info').textContent = 'Could not read this game.';
-        game = g; me = name.toLowerCase(); review = null; puzzle = null; flip = tag('Black').toLowerCase() === me; analyse();
+        game = g; redo = []; me = name.toLowerCase(); review = null; puzzle = null; flip = tag('Black').toLowerCase() === me; analyse();
       });
     });
   } catch (e) { box.textContent = e.message; }
 };
 
 $('review').onclick = analyse;
-$('undo').onclick = () => { if (review || puzzle) return; game.undo(); sel = null; draw(); $('moves').textContent = game.history().join(' '); };
-$('new').onclick = () => { cancel(); game = new Chess(); $('moves').innerHTML = ''; $('eval').value = 50; me = ''; review = puzzle = sel = null; draw(); $('info').textContent = 'New game. Play moves for both sides.'; };
+$('undo').onclick = () => { if (!review) step(-1); };
+$('new').onclick = () => { cancel(); redo = []; game = new Chess(); $('moves').innerHTML = ''; $('eval').value = 50; me = ''; review = puzzle = sel = null; draw(); $('info').textContent = 'New game. Play moves for both sides.'; };
 $('flip').onclick = () => { flip = !flip; review && !puzzle ? show() : draw(puzzle ? puzzle.fen : game.fen()); };
-const step = d => { if (review && !puzzle) { ply = Math.max(0, Math.min(review.moves.length, ply + d)); show(); } };
+let redo = [];
+function refreshPlay() {
+  sel = null; draw();
+  $('moves').textContent = game.history().join(' ');
+  $('info').textContent = `${game.turn() === 'w' ? 'White' : 'Black'} to move.`;
+}
+// Back and Forward work both in a review and in a game played on the board
+const step = d => { if (puzzle) return; if (!review) {
+  if (d < 0) { const m = game.undo(); if (m) redo.push(m); }
+  else { const m = redo.pop(); if (m) game.move(m); }
+  refreshPlay();
+} else { ply = Math.max(0, Math.min(review.moves.length, ply + d)); show(); } };
 $('prev').onclick = () => step(-1); $('next').onclick = () => step(1);
 document.onkeydown = e => { if (e.key === 'ArrowLeft') step(-1); if (e.key === 'ArrowRight') step(1); };
 
